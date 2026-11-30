@@ -10,6 +10,9 @@
 //! (no callbacks at all) whenever nothing is playing. So the wall clock sets
 //! the pace: every tick the mixer writes out as much audio as time has passed,
 //! taking what each source has buffered and filling a gap with silence.
+//!
+//! Either source can be switched on or off mid-recording. The file keeps
+//! running through the switch; with both off it records silence.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -96,8 +99,19 @@ pub struct Tape {
     system_level: Arc<AtomicU32>,
 }
 
+/// What the recording thread is told while it runs.
+enum Command {
+    /// Switch sources on or off; the reply says whether it worked.
+    Sources {
+        microphone: Option<Option<String>>,
+        system: bool,
+        reply: mpsc::Sender<Result<(), TapeError>>,
+    },
+    Stop,
+}
+
 struct Active {
-    stop_tx: mpsc::Sender<()>,
+    ctl_tx: mpsc::Sender<Command>,
     handle: thread::JoinHandle<Result<Finished, TapeError>>,
     started: Instant,
     path: PathBuf,
@@ -159,20 +173,20 @@ impl Tape {
             return Err(TapeError::NothingToRecord);
         }
 
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ctl_tx, ctl_rx) = mpsc::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), TapeError>>();
         let levels = (Arc::clone(&self.mic_level), Arc::clone(&self.system_level));
         let (mic, system, path) = (plan.microphone.is_some(), plan.system, plan.path.clone());
 
         let handle = thread::Builder::new()
             .name("whispr-tape".into())
-            .spawn(move || run(plan, levels, stop_rx, ready_tx))
+            .spawn(move || run(plan, levels, ctl_rx, ready_tx))
             .map_err(|_| TapeError::ThreadPanic)?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => {
                 *slot = Some(Active {
-                    stop_tx,
+                    ctl_tx,
                     handle,
                     started: Instant::now(),
                     path,
@@ -192,6 +206,33 @@ impl Tape {
         }
     }
 
+    /// Switch the microphone or the computer audio on or off mid-recording.
+    /// A device that fails to open leaves the recording as it was.
+    pub fn set_sources(
+        &self,
+        microphone: Option<Option<String>>,
+        system: bool,
+    ) -> Result<TapeStatus, TapeError> {
+        {
+            let mut slot = self.active.lock().unwrap();
+            let active = slot.as_mut().ok_or(TapeError::NotRecording)?;
+            let mic = microphone.is_some();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            active
+                .ctl_tx
+                .send(Command::Sources {
+                    microphone,
+                    system,
+                    reply: reply_tx,
+                })
+                .map_err(|_| TapeError::ThreadPanic)?;
+            reply_rx.recv().map_err(|_| TapeError::ThreadPanic)??;
+            active.mic = mic;
+            active.system = system;
+        }
+        Ok(self.status())
+    }
+
     /// Stop, finish the file and say where it is.
     pub fn stop(&self) -> Result<Finished, TapeError> {
         let active = self
@@ -200,7 +241,7 @@ impl Tape {
             .unwrap()
             .take()
             .ok_or(TapeError::NotRecording)?;
-        let _ = active.stop_tx.send(());
+        let _ = active.ctl_tx.send(Command::Stop);
         let result = active.handle.join().unwrap_or(Err(TapeError::ThreadPanic));
         self.mic_level.store(0f32.to_bits(), Ordering::Relaxed);
         self.system_level.store(0f32.to_bits(), Ordering::Relaxed);
@@ -243,12 +284,113 @@ impl Input {
         }
         self.resampler.push(&fresh, &mut self.queue);
     }
+
+    /// Stop capturing and hand back what is still waiting to be mixed.
+    fn close(self) -> VecDeque<f32> {
+        let Input {
+            _stream: stream,
+            incoming,
+            mut resampler,
+            mut queue,
+            level,
+        } = self;
+        drop(stream);
+        let rest = std::mem::take(&mut *incoming.lock().unwrap());
+        resampler.push(&rest, &mut queue);
+        level.store(0f32.to_bits(), Ordering::Relaxed);
+        queue
+    }
+}
+
+/// The sources recording right now, switched on and off as the meeting goes.
+struct Live {
+    mic: Option<Input>,
+    system: Option<Input>,
+    /// What a source still had queued when it was switched off. It is mixed
+    /// out before it is dropped, so switching off never clips the last word.
+    leftovers: Vec<VecDeque<f32>>,
+    mic_level: Arc<AtomicU32>,
+    system_level: Arc<AtomicU32>,
+}
+
+impl Live {
+    /// Match the sources to what is asked for. New sources are opened before
+    /// any is closed, so a device that fails to open changes nothing.
+    ///
+    /// `lead` is how much silence a source opened now needs ahead of its audio
+    /// to land in step with the mix, which runs a little behind real time.
+    fn set(
+        &mut self,
+        microphone: &Option<Option<String>>,
+        system: bool,
+        lead: &dyn Fn() -> usize,
+    ) -> Result<(), TapeError> {
+        let open = |device: Result<cpal::Device, AudioError>, source, level| {
+            let mut input = device.and_then(|d| Input::open(&d, source, level))?;
+            input.queue.resize(lead(), 0.0);
+            Ok::<_, AudioError>(input)
+        };
+        let new_mic = match (microphone, &self.mic) {
+            (Some(name), None) => Some(
+                open(
+                    audio::find_input_device(name.as_deref()),
+                    Source::Microphone,
+                    Arc::clone(&self.mic_level),
+                )
+                .map_err(TapeError::Microphone)?,
+            ),
+            _ => None,
+        };
+        let new_system = if system && self.system.is_none() {
+            Some(
+                open(
+                    audio::default_output_device(),
+                    Source::Loopback,
+                    Arc::clone(&self.system_level),
+                )
+                .map_err(TapeError::Loopback)?,
+            )
+        } else {
+            None
+        };
+
+        if new_mic.is_some() {
+            self.mic = new_mic;
+        }
+        if new_system.is_some() {
+            self.system = new_system;
+        }
+        if microphone.is_none() {
+            if let Some(input) = self.mic.take() {
+                self.leftovers.push(input.close());
+            }
+        }
+        if !system {
+            if let Some(input) = self.system.take() {
+                self.leftovers.push(input.close());
+            }
+        }
+        Ok(())
+    }
+
+    fn inputs(&mut self) -> impl Iterator<Item = &mut Input> + '_ {
+        self.mic.iter_mut().chain(self.system.iter_mut())
+    }
+
+    /// Everything waiting to be mixed: the live sources and the leftovers.
+    fn queues(&mut self) -> impl Iterator<Item = &mut VecDeque<f32>> + '_ {
+        self.mic
+            .iter_mut()
+            .chain(self.system.iter_mut())
+            .map(|i| &mut i.queue)
+            .chain(self.leftovers.iter_mut())
+    }
 }
 
 fn run(
     plan: Plan,
     (mic_level, system_level): (Arc<AtomicU32>, Arc<AtomicU32>),
-    stop_rx: mpsc::Receiver<()>,
+    ctl_rx: mpsc::Receiver<Command>,
     ready_tx: mpsc::Sender<Result<(), TapeError>>,
 ) -> Result<Finished, TapeError> {
     macro_rules! bail {
@@ -258,22 +400,15 @@ fn run(
         }};
     }
 
-    let mut inputs = Vec::new();
-    if let Some(name) = &plan.microphone {
-        let opened = audio::find_input_device(name.as_deref())
-            .and_then(|d| Input::open(&d, Source::Microphone, mic_level));
-        match opened {
-            Ok(input) => inputs.push(input),
-            Err(e) => bail!(TapeError::Microphone(e)),
-        }
-    }
-    if plan.system {
-        let opened = audio::default_output_device()
-            .and_then(|d| Input::open(&d, Source::Loopback, system_level));
-        match opened {
-            Ok(input) => inputs.push(input),
-            Err(e) => bail!(TapeError::Loopback(e)),
-        }
+    let mut live = Live {
+        mic: None,
+        system: None,
+        leftovers: Vec::new(),
+        mic_level,
+        system_level,
+    };
+    if let Err(e) = live.set(&plan.microphone, plan.system, &|| 0) {
+        bail!(e);
     }
 
     let mut encoder = match new_encoder() {
@@ -296,26 +431,44 @@ fn run(
     let mut mp3: Vec<u8> = Vec::new();
 
     let result = loop {
-        let stopping = !matches!(stop_rx.recv_timeout(TICK), Err(mpsc::RecvTimeoutError::Timeout));
-        for input in &mut inputs {
+        let stopping = match ctl_rx.recv_timeout(TICK) {
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Ok(Command::Sources {
+                microphone,
+                system,
+                reply,
+            }) => {
+                // The mix has written up to `written`; a source opened now
+                // starts at the wall clock, so the gap between is silence.
+                let lead = || {
+                    let now = (started.elapsed().as_secs_f64() * RATE as f64) as u64;
+                    now.saturating_sub(written) as usize
+                };
+                let _ = reply.send(live.set(&microphone, system, &lead));
+                false
+            }
+            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+        };
+        for input in live.inputs() {
             input.pull();
         }
 
         // On the last pass, everything still queued goes out.
         let due = if stopping {
-            inputs.iter().map(|i| i.queue.len()).max().unwrap_or(0)
+            live.queues().map(|q| q.len()).max().unwrap_or(0)
         } else {
             let now = (started.elapsed().as_secs_f64() * RATE as f64) as u64;
             now.saturating_sub(latency).saturating_sub(written) as usize
         };
 
-        mix_into(&mut mix, &mut inputs, due);
+        mix_into(&mut mix, live.queues(), due);
         if !stopping {
-            for input in &mut inputs {
+            for input in live.inputs() {
                 let excess = input.queue.len().saturating_sub(max_backlog);
                 input.queue.drain(..excess);
             }
         }
+        live.leftovers.retain(|q| !q.is_empty());
         written += due as u64;
 
         mp3.clear();
@@ -331,7 +484,7 @@ fn run(
     };
 
     // Stop capturing before the file is closed.
-    drop(inputs);
+    drop(live);
     drop(out);
     result?;
 
@@ -343,13 +496,14 @@ fn run(
     })
 }
 
-/// Sum the next `due` samples of every input into `mix`, with silence where an
-/// input has nothing (loopback while nothing plays).
-fn mix_into(mix: &mut Vec<f32>, inputs: &mut [Input], due: usize) {
+/// Sum the next `due` samples of every queue into `mix`, with silence where a
+/// queue has nothing (loopback while nothing plays, or no source on at all).
+fn mix_into<'a>(mix: &mut Vec<f32>, queues: impl Iterator<Item = &'a mut VecDeque<f32>>, due: usize) {
     mix.clear();
     mix.resize(due, 0.0);
-    for input in inputs {
-        for (slot, sample) in mix.iter_mut().zip(input.queue.drain(..due.min(input.queue.len()))) {
+    for queue in queues {
+        let n = due.min(queue.len());
+        for (slot, sample) in mix.iter_mut().zip(queue.drain(..n)) {
             *slot += sample;
         }
     }
@@ -545,6 +699,22 @@ mod tests {
     }
 
     #[test]
+    fn mix_sums_queues_and_fills_gaps_with_silence() {
+        let mut long = VecDeque::from([0.5f32; 4]);
+        let mut short = VecDeque::from([0.25f32; 2]);
+        let mut empty = VecDeque::new();
+        let mut mix = Vec::new();
+        mix_into(&mut mix, [&mut long, &mut short, &mut empty].into_iter(), 3);
+        assert_eq!(mix, [0.75, 0.75, 0.5]);
+        assert_eq!(long.len(), 1);
+        assert!(short.is_empty());
+
+        // Nothing queued at all (both sources off): pure silence, full length.
+        mix_into(&mut mix, std::iter::empty(), 5);
+        assert_eq!(mix, [0.0; 5]);
+    }
+
+    #[test]
     fn next_path_never_overwrites() {
         let dir = std::env::temp_dir().join(format!("whispr-tape-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -581,5 +751,45 @@ mod tests {
             done.path, done.duration_secs, done.bytes, peaks.0, peaks.1
         );
         assert!((done.duration_secs - 5.0).abs() < 0.5);
+    }
+
+    /// Switches the sources mid-recording: mic, both, computer only, neither,
+    /// mic again. The file keeps running through every switch.
+    /// `cargo test --lib -- --ignored switch_sources_mid_recording --nocapture`
+    #[test]
+    #[ignore = "needs audio devices"]
+    fn switch_sources_mid_recording() {
+        let dir = std::env::temp_dir().join("whispr-tape-live");
+        let tape = Tape::default();
+        tape.start(Plan {
+            microphone: Some(None),
+            system: false,
+            path: next_path(&dir),
+        })
+        .expect("could not start");
+        let steps = [(true, true), (false, true), (false, false), (true, false)];
+        for (mic, system) in steps {
+            std::thread::sleep(Duration::from_secs(1));
+            let switched = Instant::now();
+            let status = tape
+                .set_sources(mic.then_some(None), system)
+                .unwrap_or_else(|e| panic!("switch to mic {mic}, system {system}: {e}"));
+            println!(
+                "mic {mic}, system {system}: switched in {} ms",
+                switched.elapsed().as_millis()
+            );
+            assert!(status.recording);
+            assert_eq!((status.mic, status.system), (mic, system));
+            if !mic {
+                assert_eq!(tape.mic_level(), 0.0, "mic level must drop when it is off");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let done = tape.stop().expect("could not stop");
+        println!("{} - {:.2} s, {} bytes", done.path, done.duration_secs, done.bytes);
+        assert!((done.duration_secs - 5.0).abs() < 0.5);
+        // Constant bitrate: the size follows the length, gaps included.
+        let expected = done.duration_secs * KBPS as f64 * 1000.0 / 8.0;
+        assert!((done.bytes as f64 - expected).abs() < expected * 0.1);
     }
 }

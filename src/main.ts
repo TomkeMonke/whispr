@@ -592,7 +592,8 @@ function renderTape(status: TapeStatus | null, saving = false) {
   els.tapeRecord.disabled = saving;
   els.tapeRecord.setAttribute("aria-label", tapeRecording ? "Stop recording" : "Start recording");
   els.navRecordDot.hidden = !tapeRecording;
-  els.tapeMic.disabled = els.tapeSystem.disabled = tapeRecording || saving;
+  // The sources switch live mid-recording; only finishing the file locks them.
+  els.tapeMic.disabled = els.tapeSystem.disabled = saving;
 
   if (tapeClockTimer !== undefined) clearInterval(tapeClockTimer);
   tapeClockTimer = undefined;
@@ -613,8 +614,13 @@ function renderTape(status: TapeStatus | null, saving = false) {
   };
   tick();
   tapeClockTimer = window.setInterval(tick, 250);
-  els.tapeStatus.textContent = "Recording";
-  els.tapeSub.textContent = status.path ? fileName(status.path) : "";
+  const silent = !status.mic && !status.system;
+  els.tapeStatus.textContent = silent ? "Recording silence" : "Recording";
+  els.tapeSub.textContent = silent
+    ? "Both sources are off - turn one back on below"
+    : status.path
+      ? fileName(status.path)
+      : "";
   if (status.mic) {
     tapeMicFlow.start();
     els.tapeMicMeter.classList.add("is-live");
@@ -631,9 +637,40 @@ function renderTapeMicHint() {
   }. Change it on the Dictate page`;
 }
 
+/**
+ * A toggle flipped mid-recording switches that source at once. Either way it
+ * is saved, so the next recording starts the same way.
+ */
+async function changeTapeSource() {
+  if (!tapeRecording) {
+    await persistSettings();
+    return;
+  }
+  showTapeError(null);
+  els.tapeMic.disabled = els.tapeSystem.disabled = true;
+  try {
+    renderTape(
+      await invoke<TapeStatus>("tape_set_sources", {
+        mic: els.tapeMic.checked,
+        system: els.tapeSystem.checked,
+      }),
+    );
+  } catch (e) {
+    // Not switched (device missing or busy): show what is really recording.
+    els.tapeMic.checked = settings.tape_mic;
+    els.tapeSystem.checked = settings.tape_system;
+    els.tapeMic.disabled = els.tapeSystem.disabled = false;
+    showTapeError(String(e));
+    return;
+  }
+  await persistSettings();
+}
+
 async function toggleTape() {
   showTapeError(null);
   if (!tapeRecording) {
+    // Locked until it starts, so the toggles cannot drift from what records.
+    els.tapeMic.disabled = els.tapeSystem.disabled = true;
     try {
       renderTape(await invoke<TapeStatus>("tape_start"));
     } catch (e) {
@@ -738,8 +775,8 @@ els.navDictate.addEventListener("click", () => showView("dictate"));
 els.navSettings.addEventListener("click", () => showView("settings"));
 els.navRecord.addEventListener("click", () => showView("record"));
 els.tapeRecord.addEventListener("click", toggleTape);
-els.tapeMic.addEventListener("change", persistSettings);
-els.tapeSystem.addEventListener("change", persistSettings);
+els.tapeMic.addEventListener("change", changeTapeSource);
+els.tapeSystem.addEventListener("change", changeTapeSource);
 els.tapesOpen.addEventListener("click", () =>
   invoke("open_tapes_folder").catch((e) => showTapeError(String(e))),
 );

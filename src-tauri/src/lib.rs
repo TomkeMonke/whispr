@@ -490,6 +490,21 @@ fn tape_stop(app: AppHandle, state: State<'_, AppState>) -> Result<tape::Finishe
     result
 }
 
+/// Switch the microphone or the computer audio on or off mid-recording. The
+/// page saves the toggles itself, so the next recording starts the same way.
+#[tauri::command]
+fn tape_set_sources(
+    state: State<'_, AppState>,
+    mic: bool,
+    system: bool,
+) -> Result<tape::TapeStatus, String> {
+    let microphone = state.settings.lock().unwrap().microphone.clone();
+    state
+        .tape
+        .set_sources(mic.then_some(microphone), system)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn tape_status(state: State<'_, AppState>) -> tape::TapeStatus {
     state.tape.status()
@@ -877,6 +892,7 @@ pub fn run() {
             set_autostart,
             tape_start,
             tape_stop,
+            tape_set_sources,
             tape_status,
             tape_mic_level,
             tape_system_level,
